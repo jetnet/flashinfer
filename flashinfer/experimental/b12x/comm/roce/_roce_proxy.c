@@ -1031,8 +1031,9 @@ static int ring_submit(roce_ctx_t* c, int origin, int rail, int slot, int next,
   z.send_flags = IBV_SEND_INLINE | IBV_SEND_SIGNALED;
   z.wr.rdma.remote_addr = mailbox;
   z.wr.rdma.rkey = c->ring_rkey[rail][next];
-  // Ring contexts only: unreserved, and outside the CQ bound of the WFET idle wait, which ring
-  // contexts never use (roce_wfe_eligible).
+  // Ring contexts only: a relay chain of up to three work requests, gated by reserve() in
+  // ring_post and by ROCE_RELAY_OPS in ring_service_slot. It lies outside the CQ bound of the WFET
+  // idle wait, which ring contexts never use (roce_wfe_eligible).
   int rc = ibv_post_send(c->hca[h].qp[next][0], d->nbytes ? &a : &b, &bad);
   if (rc != 0) {
     set_err(c, "ring submit", rc);
@@ -2299,7 +2300,8 @@ static void* proxy_main(void* arg) {
   const uint64_t wfe_slice = roce_use_wfe(c) ? roce_cntfrq() / 1000 : 0;  // bounded park: 1 ms
   const int use_wfe = wfe_slice != 0;  // a counter below 1 kHz cannot bound a park: poll
 #else
-  const int use_wfe = roce_wfe_eligible(c, 0);  // always 0: no WFET here
+  // Always 0: no WFET here. Calling the helper also keeps clang's -Wunused-function quiet.
+  const int use_wfe = roce_wfe_eligible(c, 0);
 #endif
   while (atomic_load_explicit(&c->running, memory_order_relaxed)) {
     uint32_t seq = __atomic_load_n(&ctrl[CTRL_SEQ], __ATOMIC_ACQUIRE);
