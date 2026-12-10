@@ -130,7 +130,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(__linux__)
 #include <sys/auxv.h>
 #endif
 
@@ -211,7 +211,9 @@ _Static_assert(HAIRPIN_MAX_INFLIGHT_SEGS < ROCE_RESERVE_OPS,
 #define PIPE_PHASE_AG 2u
 // Model graphs leave sub-millisecond gaps between collectives.  Keep the
 // proxy hot across those gaps; sleeping there adds one scheduler wakeup to
-// every collective on the graph's critical path.
+// every collective on the graph's critical path.  On aarch64 Linux cores with
+// FEAT_WFxT, mesh transports wait in WFET instead of spinning (see
+// roce_wait_change); no scheduler wakeup is involved there either.
 #define ROCE_IDLE_SPINS 20000000
 
 // Experimental neighbor transport in rank order. Only the two cable-neighbor QPs
@@ -1029,6 +1031,8 @@ static int ring_submit(roce_ctx_t* c, int origin, int rail, int slot, int next,
   z.send_flags = IBV_SEND_INLINE | IBV_SEND_SIGNALED;
   z.wr.rdma.remote_addr = mailbox;
   z.wr.rdma.rkey = c->ring_rkey[rail][next];
+  // Ring contexts only: unreserved, and outside the CQ bound of the WFET idle wait, which ring
+  // contexts never use (roce_wfe_eligible).
   int rc = ibv_post_send(c->hca[h].qp[next][0], d->nbytes ? &a : &b, &bad);
   if (rc != 0) {
     set_err(c, "ring submit", rc);
@@ -2137,16 +2141,19 @@ static int run_varlen_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint32_t 
 
 // Idle doorbell wait.  On aarch64 cores with FEAT_WFxT (HWCAP2_WFXT, e.g. the
 // Cortex-X925/A725 CPUs of GB10), the proxy parks in WFET with the exclusive
-// monitor armed on the doorbell's cache line instead of spinning on it.  This
-// relies on the GPU's store of the next sequence to the coherent pinned host
-// region clearing the monitor, which wakes the core.  WFET's absolute deadline
+// monitor armed on the doorbell's cache line instead of spinning on it.  The
+// GPU's store of the next sequence to the coherent pinned host region is
+// expected to clear the monitor and wake the core; WFET's absolute deadline
 // (1 ms) bounds every park, so a missed wake costs at most that.  Until the
 // nap, at most one park budget (1 ms) passes between doorbell and running-flag
 // checks and at most eight (8 ms) between completion-queue drains, which is
 // where completion errors surface; earlier wakes shorten both, and scheduling
 // and drain work are not included.  Other CPUs, the ring transports (whose idle
 // loop also forwards neighbors' mailbox traffic that never touches the doorbell
-// line) and hairpin-paced transports keep the spin.
+// line) and hairpin-paced transports keep the spin.  So do other operating
+// systems: only Linux's AT_HWCAP2 is queried.  When Linux's arm64 event stream
+// is on ("evtstrm" in /proc/cpuinfo), it also ends parks, so they are usually
+// much shorter than the deadline (131 us on GB10).
 //
 // The longer gap between drains must not let completions overrun a CQ.  On the
 // transports that park, every post waits in reserve() (post_striped, credits,
@@ -2154,21 +2161,26 @@ static int run_varlen_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint32_t 
 // ROCE_RESERVE_OPS signaled ops, each of at most two work requests (payload and
 // flag); an error flushes every one of them with its own completion.  The CQ of
 // each HCA holds at least ROCE_SEND_DEPTH * ROCE_MAX_PEERS completions per lane.
+// A drain (drain_cq) takes up to 32 completions per HCA, so a backlog clears
+// over several drains, all within the CQ's capacity.
 _Static_assert(2u * ROCE_RESERVE_OPS * (ROCE_MAX_PEERS - 1) <= ROCE_SEND_DEPTH * ROCE_MAX_PEERS,
                "a CQ must hold every completion the parked transports can owe");
 #define ROCE_HWCAP2_WFXT (1ull << 31)  // AT_HWCAP2 bit for FEAT_WFxT (HWCAP2_WFXT)
-#if defined(__aarch64__) && defined(HWCAP2_WFXT)
+#if defined(__aarch64__) && defined(__linux__) && defined(HWCAP2_WFXT)
 _Static_assert(ROCE_HWCAP2_WFXT == HWCAP2_WFXT, "AT_HWCAP2 FEAT_WFxT bit");
 #endif
 static inline int roce_wfe_eligible(const roce_ctx_t* c, uint64_t hwcap2) {
   return c->ring == NULL && !c->hairpin_pacing && (hwcap2 & ROCE_HWCAP2_WFXT) != 0;
 }
-#if defined(__aarch64__)
 // After this many parks without a doorbell the proxy naps between polls instead,
 // exactly as the spinning loop does after ROCE_IDLE_SPINS, so a long idle stretch
-// leaves the core to the kernel's idle states: 8192 nominal 1 ms park budgets,
-// excluding scheduling and drain time; early wakes shorten the stretch.
+// leaves the core to the kernel's idle states: at most 8192 park budgets of 1 ms,
+// excluding scheduling and drain time; early wakes shorten the stretch.  Tests
+// may define a smaller value.
+#ifndef ROCE_WFE_IDLE_PARKS
 #define ROCE_WFE_IDLE_PARKS 8192
+#endif
+#if defined(__aarch64__) && defined(__linux__)
 static inline uint64_t roce_cntvct(void) {
   uint64_t t;
   __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t)::"memory");
@@ -2281,13 +2293,13 @@ static void* proxy_main(void* arg) {
   // correct however long the thread is away.
   uint64_t idle = 0;
   const struct timespec nap = {0, 20000};
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(__linux__)
   // c->ring and c->hairpin_pacing are fixed before the first roce_start: roce_enable_ring and
   // roce_set_hairpin_peers reject a started context.
-  const int use_wfe = roce_use_wfe(c);
-  const uint64_t wfe_slice = use_wfe ? roce_cntfrq() / 1000 : 0;  // bounded park: 1 ms
+  const uint64_t wfe_slice = roce_use_wfe(c) ? roce_cntfrq() / 1000 : 0;  // bounded park: 1 ms
+  const int use_wfe = wfe_slice != 0;  // a counter below 1 kHz cannot bound a park: poll
 #else
-  const int use_wfe = roce_wfe_eligible(c, 0);  // always 0: no WFET outside aarch64
+  const int use_wfe = roce_wfe_eligible(c, 0);  // always 0: no WFET here
 #endif
   while (atomic_load_explicit(&c->running, memory_order_relaxed)) {
     uint32_t seq = __atomic_load_n(&ctrl[CTRL_SEQ], __ATOMIC_ACQUIRE);
@@ -2302,12 +2314,8 @@ static void* proxy_main(void* arg) {
     }
     if (seq == c->last_seq) {
       idle++;
-#if defined(__aarch64__)
       // Park until the long-idle nap; from then on poll and drain like the spinning loop.
       const int parking = use_wfe && idle <= ROCE_WFE_IDLE_PARKS;
-#else
-      const int parking = use_wfe;  // always 0
-#endif
       if (c->ring != NULL) {
         int ring2_active = (c->last_kind == KIND_RING2_STEP1 || c->last_kind == KIND_RING2_STEP2);
         if (!ring2_active || (idle & 15u) == 0) {
@@ -2329,20 +2337,18 @@ static void* proxy_main(void* arg) {
           return NULL;
         }
       }
+      // A long idle stretch naps: after the parks, or after ROCE_IDLE_SPINS polls.
+      const int napping = !parking && (use_wfe || idle >= ROCE_IDLE_SPINS);
 #ifdef ROCE_PROXY_IDLE_HOOK
-      ROCE_PROXY_IDLE_HOOK(c, parking, idle);  // test builds only
+      ROCE_PROXY_IDLE_HOOK(c, parking, napping, idle);  // test builds only
 #endif
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(__linux__)
       if (parking) {
         roce_wait_change(&ctrl[CTRL_SEQ], seq, roce_cntvct() + wfe_slice);
         continue;
       }
-      if (use_wfe) {
-        nanosleep(&nap, NULL);  // a long idle stretch naps, as the spinning loop does
-        continue;
-      }
 #endif
-      if (idle >= ROCE_IDLE_SPINS) {
+      if (napping) {
         nanosleep(&nap, NULL);
       }
       continue;
